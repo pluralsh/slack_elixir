@@ -60,31 +60,32 @@ defmodule Slack.API do
   @doc """
   GET pages from Slack API as a `Stream`.
 
-  You can start at a cursor if you pass in `:next_cursor` as one of the `args`.
-  Note that it is assumed to be an atom key. If you use a string key you'll
-  end up with `next_cursor` parameter twice.
+  You can start at a cursor if you pass in `:cursor` (or `:next_cursor`, kept for compatibility) as one of the
+  `args`.  Note that it is assumed to be an atom key.
+
+  Each page after the first is requested with Slack's `cursor` parameter, set to the previous page's
+  `response_metadata.next_cursor`.  The stream ends at an empty cursor, or if Slack hands back the cursor it was just
+  given, which would otherwise repeat the same page forever.
   """
   @spec stream(String.t(), String.t(), String.t(), map() | keyword()) :: Enumerable.t()
   def stream(endpoint, token, resource, args \\ %{}) do
-    {starting_cursor, args} =
-      args
-      |> Map.new()
-      |> Map.pop(:next_cursor, nil)
+    args = Map.new(args)
+    {next_cursor, args} = Map.pop(args, :next_cursor)
+    {cursor, args} = Map.pop(args, :cursor)
 
     Stream.resource(
       # start_fun
-      fn -> starting_cursor end,
+      fn -> {:start, cursor || next_cursor} end,
 
       # next_fun
       fn
-        "" ->
-          {:halt, nil}
+        :done ->
+          {:halt, :done}
 
-        cursor ->
-          case get(endpoint, token, Map.merge(args, %{next_cursor: cursor})) do
+        {_, cursor} = page ->
+          case get(endpoint, token, page_args(args, cursor)) do
             {:ok, %{"ok" => true, ^resource => data} = body} ->
-              cursor = get_in(body, ["response_metadata", "next_cursor"]) || ""
-              {data, cursor}
+              {data, next_page(page, get_in(body, ["response_metadata", "next_cursor"]))}
 
             {_, error} ->
               raise "Error fetching #{resource}: #{inspect(error)}"
@@ -97,4 +98,14 @@ defmodule Slack.API do
       end
     )
   end
+
+  defp page_args(args, cursor) when cursor in [nil, ""], do: args
+  defp page_args(args, cursor), do: Map.put(args, :cursor, cursor)
+
+  defp next_page(_, cursor) when cursor in [nil, ""], do: :done
+  defp next_page({_, cursor}, cursor) do
+    Logger.warning("[Slack.API] stream got back the cursor it sent, stopping rather than refetching the same page")
+    :done
+  end
+  defp next_page(_, cursor), do: {:page, cursor}
 end
